@@ -68,9 +68,23 @@ window.addEventListener('DOMContentLoaded', () => {
   setInterval(report, 1500);
 });
 
-// “新建标签”待命态：主进程唤起 Quick Find 前置位，选中结果时拦截跳转改开新标签
+// “新建标签”待命态：原生接管模式放行 Notion 站内结果的真实 SPA 路由；
+// 旧兜底模式仍拦截跳转，由主进程另开标签。
 let qfArmed = false;
-ipcRenderer.on('quick-find-arm', (_e, on) => { qfArmed = !!on; });
+let qfNative = false;
+ipcRenderer.on('quick-find-arm', (_e, on) => {
+  qfArmed = !!on;
+  qfNative = !!(on && on.native);
+});
+
+function nativePickAllowed(href) {
+  try {
+    const url = new URL(href, location.href);
+    return /^https:\/\/((www\.)?notion\.so|app\.notion\.com)\//.test(url.href);
+  } catch {
+    return false;
+  }
+}
 
 // Notion 的 Quick Find 只在 keydown 目标位于浮层内部时才响应 Escape（实测：
 // 焦点在 body 上时可信 Escape 也不关）。选中结果后焦点可能不在输入框，
@@ -92,6 +106,10 @@ window.addEventListener('click', (e) => {
   const a = e.target.closest('a[href]');
   const href = a && a.getAttribute('href');
   if (!href) return; // 点在浮层空白处，保持待命
+  if (qfNative && nativePickAllowed(href)) {
+    ipcRenderer.send('quick-find-picked', href);
+    return; // 不取消默认行为：真实结果链接由 Notion 原生 SPA 路由
+  }
   e.preventDefault();
   e.stopPropagation();
   refocusDialogInput(dlg); // 让随后的 Escape 落在浮层内，Notion 才会关它
@@ -117,6 +135,10 @@ window.addEventListener('keydown', (e) => {
   const sel = dlg.querySelector('[aria-selected="true"] a[href]') || dlg.querySelector('a[href]');
   const href = sel && sel.getAttribute('href');
   if (!href) return; // 结果不是链接形态则放行，主进程有导航兜底
+  if (qfNative && nativePickAllowed(href)) {
+    ipcRenderer.send('quick-find-picked', href);
+    return;
+  }
   e.preventDefault();
   e.stopPropagation();
   refocusDialogInput(dlg);
@@ -198,7 +220,7 @@ function uiFontOf(root, getComputedStyle) {
   return null;
 }
 function spaNavigate(doc, url) {
-  if (!url || !/^https:\/\/(www\.)?notion\.so\//.test(url)) return false;
+  if (!url || !/^https:\/\/((www\.)?notion\.so|app\.notion\.com)\//.test(url)) return false;
   if (!doc || !doc.createElement || !doc.body) return false;
   const a = doc.createElement('a');
   a.href = url;
@@ -252,12 +274,23 @@ ipcRenderer.on('ui-font-query', () => {
   ipcRenderer.send('ui-font', uiFontOf(document, window.getComputedStyle));
 });
 
-// 新标签认领预热视图后经 Notion 客户端路由瞬时跳转（注入隐藏锚点点击）；
-// 仅 notion.so URL，非法由探针侧拒绝。整页加载兜底在主进程侧。
+// 普通新标签认领预热视图后尝试经 Notion 客户端路由跳转（注入隐藏锚点点击）；
+// 当前 Notion 对裸锚点可能整页导航；Quick Find 普通选中走真实结果链接的原生 SPA + 可见视图接管。
+// 仅 Notion 应用页 URL（notion.so / app.notion.com），非法由探针侧拒绝；整页加载兜底在主进程侧。
 ipcRenderer.on('spa-navigate', (_e, url) => { spaNavigate(document, url); });
 
 // SPA 跳转改 location.href 但不反映到 webContents.getURL()，主进程据此判定跳转是否生效。
 ipcRenderer.on('location-href-query', () => { ipcRenderer.send('location-href', location.href); });
+
+// 延迟挂载探针：SPA 跳到目标后，Notion 会先清空内容再渲染（标题短暂为 "Notion"）。
+// 主进程等 href 命中且标题就绪后才把视图挂上窗口，避免新标签先露出预热视图的旧页面。
+ipcRenderer.on('spa-ready-query', () => {
+  const title = document.title || '';
+  ipcRenderer.send('spa-ready', {
+    href: location.href,
+    ready: title !== '' && title !== 'Notion',
+  });
+});
 
 contextBridge.exposeInMainWorld('notionDesktop', {
   retry: () => ipcRenderer.send('retry-load'),

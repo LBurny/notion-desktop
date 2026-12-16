@@ -188,14 +188,25 @@ function createWindow({ startHidden = false } = {}) {
   });
   if (!startHidden) win.show();
 
+  // backgroundThrottling:false 不能省：标题栏视图永远拿不到焦点，窗口失焦或启动时
+  // 窗口尚不可见的情况下 Chromium 会把它的页面判为 hidden，之后不再合成画面——
+  // 表现是标题栏区只剩视图背景色（深色主题下一条白条），标签栏/按钮全部不显示，
+  // 而该页面本身用 CDP 截图却完全正常（渲染器没问题，是不上屏）。标签视图早已这么设。
   titlebarView = new WebContentsView({
-    webPreferences: { preload: path.join(__dirname, '..', 'preload', 'titlebar.js') },
+    webPreferences: {
+      preload: path.join(__dirname, '..', 'preload', 'titlebar.js'),
+      backgroundThrottling: false,
+    },
   });
-
+  // 先定尺寸再挂载，避免以 0×0 加入窗口
+  titlebarView.setBounds({
+    x: 0, y: 0, width: win.getContentBounds().width, height: titlebarHeightNow(),
+  });
   win.contentView.addChildView(titlebarView);
   layoutViews();
 
   titlebarView.webContents.loadFile(path.join(__dirname, '..', 'renderer', 'titlebar', 'index.html'));
+
   // 标题栏加载完成后补发一次当前主题与标签状态，消除「消息先于监听注册」的竞态
   titlebarView.webContents.on('did-finish-load', () => {
     titlebarView.webContents.setZoomFactor(styleSettings ? styleSettings.zoom : 1);
@@ -409,7 +420,7 @@ app.whenReady().then(() => {
   ipcMain.on('tabs-close', (_e, id) => tabs.closeTab(id));
   ipcMain.on('tabs-new', () => tabs.newTabInteractive());
   ipcMain.on('tabs-reorder', (_e, ids) => tabs.reorder(ids));
-  ipcMain.on('quick-find-picked', (e, href) => tabs.quickFindPicked(e.sender, href));
+  ipcMain.on('quick-find-picked', (e, href, options) => tabs.quickFindPicked(e.sender, href, options));
   ipcMain.on('quick-find-dismissed', (e) => tabs.quickFindDismissed(e.sender));
 
   // 白名单校验，防非法 action 触发越权点击

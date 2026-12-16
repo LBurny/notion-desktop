@@ -146,13 +146,16 @@ test('classifyWindowOpen：登录弹窗放行、Notion 页面开标签、其余�
   assert.strictEqual(classifyWindowOpen('https://login.microsoftonline.com/common/oauth2'), 'auth-popup');
   assert.strictEqual(classifyWindowOpen('https://www.notion.so/Page1'), 'notion-page');
   assert.strictEqual(classifyWindowOpen('https://notion.so/Page2'), 'notion-page');
+  // 工作区迁移后的新域：必须开应用内标签，不能被甩给系统浏览器
+  assert.strictEqual(classifyWindowOpen('https://app.notion.com/p/Page3'), 'notion-page');
   assert.strictEqual(classifyWindowOpen('https://github.com/readdig/readdig'), 'external');
 });
 
-test('classifyWindowOpen：/signed/ 不得被 notion.so 页面规则抢走（顺序敏感）', () => {
-  // /signed/ 是 www.notion.so 子路径，分类必须在页面规则之前命中 download
+test('classifyWindowOpen：/signed/ 不得被页面规则抢走（顺序敏感）', () => {
+  // /signed/ 是应用页主机下的子路径，分类必须在页面规则之前命中 download
   const u = 'https://www.notion.so/signed/attachment%3Auuid%3Aa.doc?table=block';
   assert.notStrictEqual(classifyWindowOpen(u), 'notion-page');
+  assert.strictEqual(classifyWindowOpen('https://app.notion.com/signed/attachment%3Auuid%3Ab.doc?table=block'), 'download');
 });
 
 // 前缀匹配会把「主域名开头」的仿冒域当成自家域：www.notion.so.evil.com 曾被判成
@@ -161,6 +164,7 @@ test('classifyWindowOpen：/signed/ 不得被 notion.so 页面规则抢走（顺
 test('classifyWindowOpen：仿冒域按主机名判 external，不得被前缀骗过', () => {
   assert.strictEqual(classifyWindowOpen('https://www.notion.so.evil.com/x'), 'external');
   assert.strictEqual(classifyWindowOpen('https://notion.so.evil.com/Page1'), 'external');
+  assert.strictEqual(classifyWindowOpen('https://app.notion.com.evil.com/p/Page1'), 'external');
   assert.strictEqual(classifyWindowOpen('https://accounts.google.com.evil.com/o/oauth2/auth'), 'external');
   assert.strictEqual(classifyWindowOpen('https://login.microsoftonline.com.attacker.net/x'), 'external');
   assert.strictEqual(classifyWindowOpen('https://www.notion.so:8443/Page1'), 'notion-page', '端口不影响主机判定');

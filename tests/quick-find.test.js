@@ -27,9 +27,35 @@ test('notion.so 完整地址原样放行', () => {
   );
 });
 
+// 2026 起工作区迁移到 app.notion.com：Quick Find 结果链接是该域绝对地址，
+// 只放行 notion.so 会把选中点击静默吞掉（preload 已 preventDefault）
+test('app.notion.com 结果链接放行（新工作区域）', () => {
+  assert.equal(
+    normalizePickedUrl('https://app.notion.com/p/Note-abc?pvs=26&qid=1'),
+    'https://app.notion.com/p/Note-abc?pvs=26&qid=1',
+  );
+});
+
+test('相对地址按来源页域名解析（app.notion.com 页面不落到 www.notion.so）', () => {
+  assert.equal(
+    normalizePickedUrl('/p/Note-abc', 'https://app.notion.com/p/Source?pvs=26'),
+    'https://app.notion.com/p/Note-abc',
+  );
+  // 非法/站外 base 回落默认 BASE
+  assert.equal(
+    normalizePickedUrl('/Note-abc', 'https://evil.com/x'),
+    'https://www.notion.so/Note-abc',
+  );
+  assert.equal(
+    normalizePickedUrl('/Note-abc', 'not a url'),
+    'https://www.notion.so/Note-abc',
+  );
+});
+
 test('拒绝站外地址', () => {
   assert.equal(normalizePickedUrl('https://evil.com/x'), null);
   assert.equal(normalizePickedUrl('https://www.notion.so.evil.com/x'), null);
+  assert.equal(normalizePickedUrl('https://app.notion.com.evil.com/p/x'), null);
 });
 
 test('拒绝非 http 协议', () => {

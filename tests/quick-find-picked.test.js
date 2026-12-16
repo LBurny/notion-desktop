@@ -1,7 +1,5 @@
-// quickFindPicked 动作顺序回归测试：
-// 选中结果后要先用 Escape 关来源页上的 Quick Find 浮层，再开新标签。
-// 两处时序坑（实测）：摘除视图后注入按键会被丢弃；同 tick 内先注入再摘除，
-// 尚在队列里的按键也会被丢弃——所以开新标签必须延迟到 Escape 处理完之后。
+// quickFindPicked 原生接管回归：picked 只标记选中，真正的 did-navigate-in-page
+// 到达后才把当前可见视图改归新标签；不得 Escape、goBack 或后台补建原标签。
 //
 // tabs.js 顶层 require('electron')，用 require 钩子换成最小桩。
 const test = require('node:test');
@@ -13,7 +11,7 @@ function makeWc(log, ipcMainStub, qfState) {
     _url: 'https://www.notion.so/Page1',
     loadURL(u) { this._url = u; },
     loadFile() {},
-    on() {},
+    on(ev, fn) { if (ev === 'did-navigate-in-page') this._navInPage = fn; },
     once() {},
     // 状态查询按测试场景应答：open:true 让重试轮次自停止（顺序测试），
     // open:false 让重试每轮都尝试注入（重开回归测试）
@@ -50,6 +48,7 @@ function loadTabs(log, { qfState = { open: true, anyDialog: true }, retryDelays 
     WebContentsView: class {
       constructor() { this.webContents = makeWc(log, ipcMainStub, qfState); }
       setBackgroundColor() {}
+      setVisible() {}
       setBounds() {}
     },
     shell: { openExternal() {} },
@@ -102,30 +101,32 @@ function setup(log, opts) {
   });
 }
 
-test('选中 Quick Find 结果：Escape 关浮层必须先于来源视图摘除', async () => {
+test('原生接管：picked 不动视图，SPA 导航到达后才把可见视图改归新标签', async () => {
   const log = [];
   const tabs = setup(log);
 
-  tabs.newTab('https://www.notion.so/Page1');
-  const sourceWc = tabs.activeView().webContents;
+  const sourceId = tabs.newTab('https://www.notion.so/Page1');
+  const sourceView = tabs.activeView();
+  const sourceWc = sourceView.webContents;
   log.length = 0;
 
-  tabs.newTabInteractive(); // 在当前页唤起 Quick Find 并进入待命态
-  tabs.quickFindPicked(sourceWc, '/Page-x'); // 用户选中结果
+  tabs.newTabInteractive();
+  await tabs.quickFindPicked(sourceWc, '/Page-x');
+  assert.deepEqual(log, [], 'picked 时不得 Escape、摘除视图或新建标签');
+  assert.equal(tabs.payload().tabs.length, 1);
 
-  // 选中同 tick 只允许注入 Escape；立即摘除视图会丢掉还在队列里的按键
-  assert.deepEqual(log, ['input:Escape'], `选中同 tick 只允许注入 Escape，实际: ${log.join(',')}`);
+  sourceWc._navInPage({}, 'https://www.notion.so/Page-x', true);
+  const state = tabs.payload().tabs;
+  assert.equal(state.length, 2);
+  assert.notEqual(state.find((t) => t.active).id, sourceId);
+  assert.strictEqual(tabs.activeView(), sourceView, '接管的是同一个已可见视图');
+  assert.equal(log.includes('input:Escape'), false);
+  assert.equal(log.includes('remove'), false, '接管时原标签没有视图需要摘除/补建');
 
-  await new Promise((r) => setTimeout(r, 500)); // 等延迟的开标签动作完成
-  const escAt = log.indexOf('input:Escape');
-  const removeAt = log.indexOf('remove');
-  const addAt = log.lastIndexOf('add');
-  assert.notEqual(removeAt, -1, '延迟后应摘除来源视图并挂新视图');
-  assert.notEqual(addAt, -1);
-  assert.ok(
-    escAt < removeAt && escAt < addAt,
-    `Escape 必须先于视图摘除/新视图挂载，实际顺序: ${log.join(',')}`,
-  );
+  log.length = 0;
+  tabs.activateTab(sourceId);
+  assert.notStrictEqual(tabs.activeView(), sourceView, '原标签实际激活时才懒建自己的视图');
+  assert.deepEqual(log, ['remove', 'add'], '先摘除活动视图，再前台挂载原标签的新视图');
 });
 
 test('选中后待命解除：重试阶梯不再重开浮层', async () => {
@@ -139,7 +140,8 @@ test('选中后待命解除：重试阶梯不再重开浮层', async () => {
 
   tabs.newTabInteractive();
   await new Promise((r) => setTimeout(r, 30)); // 第 0 轮已注入一次 Ctrl+K
-  tabs.quickFindPicked(sourceWc, '/Page-x'); // 选中 → 待命解除
+  await tabs.quickFindPicked(sourceWc, '/Page-x');
+  sourceWc._navInPage({}, 'https://www.notion.so/Page-x', true); // 原生导航到达才解除待命
   await new Promise((r) => setTimeout(r, 400)); // 越过整个缩短的重试阶梯
 
   const kCount = log.filter((x) => x === 'input:k').length;

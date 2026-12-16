@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const Module = require('module');
 
-function setup({ theme = 'dark' } = {}) {
+function setup({ theme = 'dark', getHomeUrl } = {}) {
   const created = [];
   class Wc {
     constructor() { this._url = 'https://www.notion.so/'; this._k = 0; this._loads = 0; }
@@ -32,6 +32,7 @@ function setup({ theme = 'dark' } = {}) {
     const sb = createStandbyView({
       partition: 'persist:test', preloadPath: 'p.js',
       homeUrl: 'https://www.notion.so/',
+      getHomeUrl,
       getCss: () => 'css', getTheme: () => theme,
     });
     return { sb, created };
@@ -132,8 +133,7 @@ test('reinjectCss 无视图时 no-op（不抛）', () => {
 });
 
 // 认领后残留的 did-fail-load 不应再 close 销毁视图（v0.2.3「Can't add a destroyed child view」根因）
-test('认领后残留 did-fail-load 不再销毁视图、不污染预热状态', async () => {
-  const { sb, created } = setup();
+test('认领后残留 did-fail-load 不再销毁视图、不污染预热状态', async () => {  const { sb, created } = setup();
   sb.warm();
   const wc = created[0].webContents;
   wc._dom(); wc._finish();
@@ -145,4 +145,19 @@ test('认领后残留 did-fail-load 不再销毁视图、不污染预热状态',
   wc._fail({}, 1, '', 'https://www.notion.so/Page1', true);
   assert.equal(closed, false, '认领后残留 did-fail-load 不应 close 销毁视图');
   assert.equal(sb.isReady(), false, '预热状态不被残留处理器污染');
+});
+// 工作区迁到 app.notion.com 后，预热到固定的 www.notion.so 会停在登录页，
+// 认领后只能整页加载（用户可见「先跳登录页再转过去」）——目标必须跟随当前域
+test('warm：getHomeUrl 覆盖固定 homeUrl', () => {
+  const { sb, created } = setup({ getHomeUrl: () => 'https://app.notion.com/' });
+  sb.warm();
+  assert.equal(created[0].webContents._url, 'https://app.notion.com/');
+});
+
+test('warm：getHomeUrl 抛错/返回空时回落 homeUrl', () => {
+  for (const getHomeUrl of [() => { throw new Error('x'); }, () => '']) {
+    const { sb, created } = setup({ getHomeUrl });
+    sb.warm();
+    assert.equal(created[0].webContents._url, 'https://www.notion.so/');
+  }
 });

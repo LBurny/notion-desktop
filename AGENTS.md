@@ -5,7 +5,7 @@ Notion Desktop：notion.so 网页版的 Windows 桌面套壳，Electron 43（Bas
 ## 常用命令
 
 ```bash
-npm start            # 开发模式启动
+npm start            # 开发模式启动（若 node_modules/electron/dist 为空，先 node node_modules/electron/install.js 补二进制）
 npm test             # node --test，单元测试在 tests/
 npm run dist         # electron-builder 打 NSIS 安装包到 dist/（先杀掉运行中的实例，否则 EBUSY）
                      # 本机直连 GitHub 有 TLS 拦截，下载 NSIS/winCodeSign 会报
@@ -32,7 +32,8 @@ npx electron scripts/preview-menu.js [menu|style|settings|tabs]
 src/main/       主进程：index.js 只剩装配；结构归口到独立模块——
                 tabs.js 视图生命周期与导航（状态机在 tab-manager.js）；
                 quick-find-flow.js「新建标签」待命状态机（Quick Find 选中才开标签）；
-                quick-find.js 选中结果 URL 归一化（只放行 notion.so 站内）；
+                quick-find.js 选中结果 URL 归一化（只放行 Notion 应用页）；
+                notion-hosts.js Notion 应用页主机白名单单一事实源；
                 topbar-relay.js 顶栏动作转发/收藏回读/界面字体探测；
                 theme-service.js 主题归口（宽限期/落盘/广播）+ theme-store.js 持久化；
                 settings-windows.js 样式/设置子窗口（关闭改隐藏缓存）；hotkey-service.js
@@ -48,7 +49,8 @@ src/main/       主进程：index.js 只剩装配；结构归口到独立模块�
 src/preload/    contextBridge 桥：content.js（Notion 页，探针区为生成块）、
                 titlebar.js、settings.js、tray-menu.js
 src/renderer/   titlebar / tray-menu / style-settings / app-settings 四个渲染页 + error.html；
-                shared/base-win.css 子窗口共享基础样式（主题变量/圆角结构/表单行/分区/滚动）
+                shared/base-win.css 子窗口共享基础样式（主题变量/圆角结构/表单行/分区/滚动）；
+                shared/i18n.js 中英文字典（UMD），渲染页文案统一走它
 assets/         default.css 注入样式；icon.ico/icon.png/tray.png 由
                 scripts/render-icon.js 从 build/icon.svg 离屏渲染（ico 内嵌 16–256 七档，
                 Windows 按 DPI 自选尺寸，高分屏任务栏/Alt-Tab 不糊；tray.png 32px 同理）
@@ -63,18 +65,20 @@ scripts/        CDP 调试/端到端/截图脚本 + build-preload-probes.js（�
 
 `scripts/*.js` 里的 `cdp-*-scan/tree/probe/shot` 是排障时的一次性取证脚本，改动逻辑不必维护它们；断言型 `*-check` 脚本要随修复同步更新。
 
-用户数据在 `%APPDATA%/notion-desktop/`（style-settings.json、tabs.json、custom.css、window-state.json）。
+用户数据在 `%APPDATA%/notion-desktop/`（style-settings.json、tabs.json、theme.json、custom.css、window-state.json）。
 
 ## 约定与坑
 
 - **IPC**：频道名 kebab-case；同步读取走 sendSync（`get-style-settings`/`get-theme`/`system-fonts`/`system-locale`），修改走 invoke/handle（`style-settings-update`），广播用 `xxx-changed`。
+- **Notion 域名白名单只认 notion-hosts.js**：www.notion.so / notion.so / app.notion.com 的判定统一走 `isNotionAppHost` / `notionOriginOf`（quick-find.js、tab-manager.js、tabs.js 都在用），别在新代码里再手写域名列表（历史上漏 app.notion.com 导致 Quick Find 点击被吞、window.open 甩给系统浏览器、预热视图落登录页）。preload 沙箱不能 require，content.js 里的站内判定是等价内联正则，改白名单要两边同步。
 - **中文 Windows 编码**：`reg query` 等外部命令输出是 GBK，必须 `TextDecoder('gbk')` 解码，直接 utf8 会乱码。终端日志里的乱码只是显示问题，判断结果看 PASS/FAIL。
 - **button 不继承字体**：`<button>` 用 UA 控件字体，需显式 `button { font-family: inherit; }` 才能跟随 body。
 - **顶栏按钮懒挂载坑（实测）**：Notion 的开/收侧栏等顶栏按钮在冷加载/标签激活后异步挂载（骨架先出、按钮后到，窗口期实测秒级以上），盲发 `el.click()` 会静默落空（典型症状：☰ 能展开却收不回）。☰ 走 `createSidebarToggleRunner`：按 `.notion-sidebar` 实测 x 选方向 + 点击后轮询状态翻转、未翻则退避重试（约 9s 窗口），gen 闸口防连按互踩；主进程 `topbar-click` 只发动作名，选择器表由 preload 探针区解析（TOPBAR_ACTIONS 也随探针生成进 content.js）。e2e 看护：scripts/cdp-sidebar-check.js（覆盖温热路径与冷激活立即连按路径）。**非开关动作（Share/☆/⋯）同坑（用户报告"点 Share/⋯ 不显示 UI"的根因，v0.2.12）**：顶栏右侧这三个按钮比页面 chrome 更晚挂（实测冷启动 5~13s，慢加载有 >9s），旧代码单次盲点即静默丢弃且不补发；现走 `createTopbarClickRunner`（同一套 gen 闸口 + 退避重试，窗口放宽到约 13s；`isHidden` 在视图转后台/被遮挡时放弃补点，否则浮层会开在后台标签里，切回来莫名多个菜单），点中后回报 `topbar-click-applied`——收藏态要等点击真的落下再回读（`favoriteSettleMs` 固定延时可能早于延后落地的点击，曾读到旧状态）。e2e 看护：scripts/cdp-topbar-cold-check.js（启动应用后立刻抢点，修复前必 FAIL）。
 - **Notion 页面行为**：Ctrl+K 是开关（重发前先查 `[role="dialog"] input` 是否已存在）；"Open in desktop app?" 推广条也是 role=dialog 会吞掉注入按键；侧栏开关状态看 `.notion-sidebar` 的 x 坐标（-250 收起 / 0 展开），宽度恒为 270。注入按键在 Notion JS 就绪前会丢失，需带自检的重试。
 - **附件/文件点击不得开标签（v0.2.10 实测）**：点附件是 `window.open('https://www.notion.so/signed/attachment:<uuid>:<文件名>?table=block&id=…')`——URL 以 notion.so 开头但 302 到 file.notion.so 且 `Content-Disposition: attachment`，是下载不是页面；旧逻辑按前缀判成页面开了新标签（标签内容是认领的预热视图残留，看起来随机）。window-open 分流归口 tab-manager.js 的纯函数 `classifyWindowOpen`（auth-popup / download / notion-page / external 四类，顺序敏感：`/signed/` 是 www.notion.so 子路径，必须先于页面规则判断；tests/tab-manager.test.js 看护），download 类在 tabs.js 走 `wc.session.downloadURL(url)` 原地下载。保存框要等 302 响应头到达才弹，网络往返属浏览器同款延迟，非套壳引入。
 - **渲染层共享逻辑**（font-detect.js、tab-drag.js 等）用 UMD 双导出，浏览器挂 window、Node 走 module.exports 以便测试。
-- **Quick Find 选中后关浮层三坑（均实测）**：① Notion 只在 keydown 目标位于浮层内部时才响应 Escape（焦点在 body 上连可信 Escape 都不关），选中拦截时 preload 必须先把 DOM 焦点放回输入框（content.js refocusDialogInput）；② 视图被 removeChildView 摘除后注入的按键会被丢弃，同 tick 先注入再摘除也丢（队列未来得及处理），需要 Escape 处理完才能摘除——quick-find-flow.js 用探针轮询浮层关闭即走（快于旧固定 150ms），探针不通退回 150ms 兜底，绝不裸 setTimeout 直接摘；③ trigger 的重试阶梯（0~8s）在待命解除（选中/取消/切标签）后必须停轮（armedRec 闸口），否则把刚关掉的浮层重新打开。e2e 断言浮层关闭要查 `[role="dialog"] input`，裸 `[role="dialog"]` 会误中推广条；`/json` 里 notion 目标要排除 sw.js（service worker）。
+- **Quick Find 原生接管（v0.2.25 实测）**：正常页点 +/Ctrl+T 仍在当前可见页唤起 Quick Find；preload 收到 `quick-find-arm {native:true}` 后只放行站内结果的真实 click/Enter，`picked` 仅确认选中并保持待命，等 `did-navigate-in-page` 再由 `handleNav → tabs.adoptView` 把当前可见视图改归新标签。实测 `historyApi` 约 43ms、标签约 65ms、正文约 261~295ms；裸 `a.click()` 会退化整页加载，即使给普通注入 anchor 发 CDP 可信鼠标也一样，只有 Notion 自己渲染的结果链接带路由逻辑。**待命必须有 overlaySeen 闸口**：加载期重定向不接管；探针确认浮层开过或 preload 报 picked 后的导航才算选中。trigger 的 0~8s 重试阶梯在接管/取消/切标签后必须停轮。错误页回退 `newTab(home,{search:true,forceCold:true})`，结果在已创建的标签内原生导航。**域名白名单必须含 app.notion.com**；normalizePickedUrl 仍保留完整 query/hash，e2e 用 scripts/notion-target.js，别写死 notion.so。e2e 点结果用 CDP `Input.dispatchMouseEvent`，查浮层用 `[role="dialog"] input`，`/json` 排除 sw.js；多个已加载标签可能同时 `visible` 且非零尺寸，活动页选择按 `document.hasFocus() > visible > innerWidth>0`，最终上屏必须用真实 OS 鼠标/CUA 截图复核，DOM `el.click()` 切标签不等于真实激活。
+- **原生接管后的原标签懒恢复 + 冷视图加载顺序（v0.2.25 实测）**：adoptView 把旧 rec 置为 `view:null, forceCold:true`，**不在后台/遮挡状态补建视图**；新标签记 `restoreOnClose=旧 id`，关闭即回到来源。原标签实际激活时严格走 `detachOthers → ensureView(forceCold) → addChildView → layout → loadURL`；冷视图在 detached 时先 loadURL 会被 Chromium 固定判 hidden，之后只显示底色，改成挂载布局后才加载即可正常恢复。预热视图也不能未经导航就直接挂成“临时搜索标签”（同样空白），不要复用这条捷径。普通 window.open 新标签仍走 standby + deferAttach：后台 SPA/整页加载到目标、`spa-ready-query` 确认 href 与标题后才挂载；预热首页必须经 homeFor() 跟随当前工作区域，避免 www 登录页。
 - **`webContents.sendInputEvent` 致命坑（Electron 43.4.1）**：任何 key 的 sendInputEvent 都会卡死主进程（最小复现已验证）。注入文本用 `wc.insertText`；注入按键用 PowerShell SendKeys（见 src/main/slash-commands.js 的 sendEnterKey）。Notion 的菜单忽略 JS 派发的非可信 keydown。
 - **合成 KeyboardEvent 对 Notion 无效（实测）**：JS dispatch 的 keydown/keyup 是不可信事件，Quick Find（Ctrl+K）与浮层 Escape 均不响应；唤键必须走真实输入管线（sendInputEvent / SendKeys）。
 - **`executeJavaScript` 延迟坑（Electron 43.4.1，实测）**：主进程 → 页面 executeJavaScript 往返约 140ms（同页面 CDP Runtime.evaluate 仅约 1ms）。延迟敏感的页面交互（顶栏点击、收藏状态、Quick Find 浮层检查、界面字体探测）一律走 preload 探针：`wc.send` + preload 隔离世界同步读 DOM + ipcRenderer 回复，往返约 1ms（tabs.js 的 queryWc + content.js 探针区）。沙箱 preload 无法 require 本地模块，content.js 探针由 `scripts/build-preload-probes.js` 从 topbar-actions.js 生成（标记区间 `[probes:generated begin/end]`）；改探针函数后必须 `npm run sync-probes`，tests/probe-sync.test.js 校验新鲜度（stale 时 CI/测试直接失败）。
@@ -91,12 +95,13 @@ scripts/        CDP 调试/端到端/截图脚本 + build-preload-probes.js（�
 - **子页面设计规范**：新增设置类子页面照现有两页模板——HTML 用 `#win`（背景/圆角/裁剪）+ `#titlebar` + `#form` 结构，先引 `../shared/base-win.css` 再引页面 `style.css`（页面文件只放特有控件，禁止把共享规则复制回页面，tests/ui-css.test.js 有防回潮断言）；表单行 `.row` + `.name`（标签列 92px、控件高 28px、行距 12px），分组用 `.section`（首区 `.first` 无分隔线），多选一用 `.segmented` 分段控件（共享）；UA 原生控件（number 调节钮/滚动条）明暗靠主题块的 `color-scheme`（缺了暗色下 spinner 是白底）；原生弹层控件（select/datalist）不跟主题必须自绘（参照字体下拉）。**文案一律走 i18n**：静态文本/占位符/tooltip 在元素上标 `data-i18n` / `data-i18n-placeholder` / `data-i18n-title`，JS 动态文案用 `window.i18n.t(lang, key)`；字典在 `shared/i18n.js`（UMD），新增 key 中英两条同步加（tests/i18n.test.js 校验 key 集一致）；新渲染页引 `../shared/i18n.js`，语言解析 `resolveLanguage(settings.language, systemLocale())`（auto 时非 zh 系统一律英文），语言切换走 `language-changed` 广播即时重渲染（标题栏随 style-changed 的设置自行解析）。**渲染页共享设置快照的坑**：onLanguage 里必须重新 `settingsApi.get()` 刷新本地 settings，否则另一窗口改过的字段会被本窗之后的 commit 写回旧值。
 - **开机静默启动（login-item.js）**：`syncLoginItem(app, enabled)` 写注册表 Run 键（带 `--silent-start` 参数，仅 `app.isPackaged` 时执行，开发态不污染）；`shouldStartHidden` = wasOpenedAtLogin 或 argv 含标记（双保险），为真则 createWindow `show:false` 不弹主窗（托盘/全局快捷键照常）。设置页「启动」分区勾选即存 `launchAtLogin` 并在 `style-settings-update` 里同步登录项。
 - **托盘菜单动作分派在 tray-actions.js（纯函数）**：`open` 才 `win.show()`；style/settings 只开子窗口——主窗最小化到托盘时不连带唤醒（曾无条件 `win.show()`，开设置就弹主窗）；分派表由 tests/tray-actions.test.js 看护。
-- **安装器的桌面快捷方式（build/installer.nsh，v0.2.13 实测「装完桌面没有图标」）**：`package.json` 里 `createDesktopShortcut: false`（让安装段不建），快捷方式改由自定义完成页的勾选框在 `FinishPageLeave` 创建。**勾选状态存在 `HKCU\Software\<APP_GUID>`**（`INSTALL_REGISTRY_KEY`，不是 `…\Uninstall\<GUID>` 那个键，排障时别看错）。旧值 `DesktopShortcut` 不可信：v0.2.2 完成页两个复选框重叠时可被误点成 0，一旦残留 0 就永久默认不勾选、静默不建（改代码后本机实测注册表就是 0）；现改用 `DesktopShortcutV2`，只认新版写入的 0、其余默认勾选，装完顺手删旧值。两个已知取舍：完成页直接关掉向导不会建（只在 LEAVE 建）；`createDesktopShortcut: false` 会定义 `DO_NOT_CREATE_DESKTOP_SHORTCUT`，electron-builder 卸载段的删除逻辑整段被编译掉，所以 `customUnInstall` 里自己删（`isUpdated` 时保留，升级不删用户图标）。tests/installer-nsh.test.js 看护这几点。
+- **安装器的桌面快捷方式（build/installer.nsh，v0.2.13 实测「装完桌面没有图标」）**：`package.json` 里 `createDesktopShortcut: false`（让安装段不建），快捷方式改由自定义完成页的勾选框在 `FinishPageLeave` 创建。**勾选状态存在 `HKCU\Software\<APP_GUID>`**（`INSTALL_REGISTRY_KEY`，不是 `…\Uninstall\<GUID>` 那个键，排障时别看错）。旧值 `DesktopShortcut` 不可信：v0.2.2 完成页两个复选框重叠时可被误点成 0，一旦残留 0 就永久默认不勾选、静默不建（改代码后本机实测注册表就是 0）；现改用 `DesktopShortcutV2`，只认新版写入的 0、其余默认勾选，装完顺手删旧值。两个已知取舍：完成页直接关掉向导不会建（只在 LEAVE 建）；`createDesktopShortcut: false` 会定义 `DO_NOT_CREATE_DESKTOP_SHORTCUT`，electron-builder 卸载段的删除逻辑整段被编译掉，所以 `customUnInstall` 里自己删（`isUpdated` 时保留，升级不删用户图标）。**升级后图标空白（v0.2.18 实测）**：静默安装/跳过完成页不会走 `FinishPageLeave`，exe 被整体替换后 Explorer 仍可能缓存空白文档图标（快捷方式 target 与 exe 内嵌图标均正常）；`customInstall` 在 `$newDesktopLink` 已存在时重建（同 exe 0 号图标 + SetLnkAUMI + `SHChangeNotify`）触发 shell 重读，只在已存在时建、不违背用户取消勾选的选择。tests/installer-nsh.test.js 看护这几点。
+- **标题栏变白条 = 标题栏视图被后台节流判 hidden（v0.2.21 实测）**：标题栏 WebContentsView 永远拿不到焦点，窗口失焦或启动时窗口尚未可见，Chromium 会把它的页面判为 `visibilityState:'hidden'` 且不再合成——屏幕上只剩视图背景色（深色主题下是顶部一条白条），标签栏/Share/窗口按钮全部消失；但用 CDP 截该页面完全正常（渲染器没坏，只是不上屏，容易被误判成布局/主题问题）。修法：标题栏 WebContentsView 与标签视图一样设 `webPreferences.backgroundThrottling: false`，并先 `setBounds` 再 `addChildView`（不要以 0×0 挂载）。排查手法：对该页 `Runtime.evaluate('document.visibilityState')`，再用 `titlebarView.setBackgroundColor('#ff0000')` 看白条是否变红即可确认归属。tests/titlebar-view.test.js 看护。
 - **关闭窗口=退出程序的退出路径（close-action.js，实测坑）**：`closeAction='quit'` 不能只靠「放行关闭 → `window-all-closed` → `app.quit()`」。托盘菜单窗与缓存的样式/设置窗是**隐藏但未销毁**的 BrowserWindow，它们让 `window-all-closed` 永不触发：主窗消失、进程残留，之后点托盘图标/按显隐键会对已销毁的 `win` 抛 `Object has been destroyed`（Electron 43 已实测复现）。决策归 close-action.js 的 `windowClosePlan`，quit 分支必须主动 `app.quit()`（用 `setImmediate` 避免在 close 事件栈里重入）；托盘/全局快捷键回调统一过 `winAlive()` 闸口。tests/close-action.test.js 看护决策表。
 - **公式默认字体优先 Times New Roman**：`pickMathDefaultFont`（font-detect.js）优先返回已装的 Times New Roman（Windows 几乎必装，与正文拉丁字体一致）；未装才回落 Modern 系模糊匹配——名字含 `modern` 才入候选，`math` 仅系内加权（只看 math 会被 Windows 必装的 Cambria Math 抢位，实测坑，占位符曾显示"默认：Cambria Math"）；Times New Roman 与 Modern 系都没装才完全交给 default.css 的 KaTeX_Main。`buildSettingsCss` 第二参数传已装字体表（index.js `getSystemFontsCached` 共享注册表枚举缓存）；用户填入的字体名只 `cleanFontName` 一次（再经 customFontChain 二次 trim 会改变清洗结果）；回退栈 `MATH_FONT_FALLBACKS` 与已选字体 `normalizeFontName` 去重，避免默认 Times New Roman 在链中重复。**行内公式选择器**：`MATH_SELECTORS` 里 `.notion-text-block .katex:not(.katex-display .katex)` (0,4,0) 复用 default.css 同特异性 `:not` 选择器压过 custom.css 旧副本；通用 `.katex:not(.katex-display .katex)` (0,3,0) 覆盖标题/列表/引用/Callout 等其它块里的行内公式（这些块无 custom.css 公式规则，只需压过正文 (0,2,0)）——只覆盖 `.notion-text-block` 会导致非段落块的行内公式落到正文字体。
 - **主题探测与持久化**：Notion 账户主题要等 JS 就绪后才打 dark class，启动早期探测恒为 light——持久化（theme.json，theme-store.js）优先于 `nativeTheme.shouldUseDarkColors`（混合模式系统拿到的是浅色）；启动 15s 宽限期内忽略与持久化 dark 冲突的 light 上报，否则 theme.json 被假象污染。加载期白闪双保险：视图 `backgroundColor` + content.js 的 document-start 早期 `<style>html{background:#191919}`（sendSync get-theme 取值，主题反转时摘除）。**`report()` 收到有效主题即便与当前相同也触发 `onApplied`（只在变化时落盘）**：持久化 dark 时启动早期那次 NC 设置可能因窗口尚未就绪而未生效，Notion 上报 dark（窗口已就绪）时需要这次重设机会——否则 Win10 无边框窗口 1px 白边会一直残留（跨机器时序差异根因，曾误判为 DWM 属性号问题）。**主题上报按域名闸口（theme-service.js `isThemeProbeUrl`，实测坑）**：preload 探针跑在所有页面，但 dark class 只有 Notion 应用页（www.notion.so / notion.so / app.notion.com）才打——calendar.notion.so 等姊妹站恒报 light，15s 宽限期后会把全局主题和 theme.json 洗成 light。content.js 按 `location.href` 停发非应用页上报，主进程 `notion-theme-changed` 处理器再按 `e.sender.getURL()` 双保险丢弃。**`nativeTheme.themeSource` 跟随应用主题**（启动一次 + onApplied 每次）：姊妹站（Notion 日历「跟随系统」外观）与任意页面的 `prefers-color-scheme` 按应用主题渲染，混合模式系统（浅色应用偏好）下日历也能吃到深色；Notion 主站用自家 class 主题、不受 media query 影响。**宽限期内被拒的 light 上报由 theme-service 记下、宽限期结束时自行重采**：preload 只在主题**变化**时上报（content.js 的 `last`），那次被拒后若页面一直就是 light 便再无重报机会——不补这一手，持久化 dark + 账户浅色的组合会永久「外壳深、页面浅」（theme-service 的 `schedule/cancel` 可注入以便单测）。
 - **单窗口深色非客户区（window-dark-mode.js，跨机器普适性坑）**：消除 Win10 无边框窗口（frame:false）最大化时 DWM 残留的 1px 白边——对窗口 HWND 调 `DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE)`，不动系统主题、不影响其他程序。**属性号跨版本变过**：Win10 2004（build 19041+）为 20，更早版本（1909 等）为 19，**先试 20、返回非 0 再退 19**，只发 20 在旧 build 机器上会静默失效。**实现用 koffi 原生 FFI（N-API 预编译）直调**，不走 PowerShell——曾用 `Add-Type` 内联编译 C#，但部分机器上编译失败（受限语言模式 CLM / 缺 csc.exe / 安全软件拦截），`[DwmApi]` 类型不存在、调用抛「找不到类型」非终止错误、返回值留空，白边残留（v0.2.8 弃用）。koffi 是 `dependencies`，原生二进制在 `@koromix/koffi-win32-x64`（optionalDependency），`asarUnpack` 必须含 `node_modules/@koromix/**`（否则 .node 在 asar 里加载失败）。**HWND 传参坑（实测）**：`getNativeWindowHandle()` 返回「存有 HWND 值的 Buffer」，koffi 的 `void*` 参数要指针值本身——`readBigInt64LE(0)` 读 BigInt 再 `koffi.as(n, 'void*')` 转指针，直接传 Buffer 会传成 Buffer 地址（返回 E_HANDLE）。调用点：index.js 窗口创建后一次 + themeService.onApplied 每次**有效上报**（含主题未变的重设）——同 build(19045) 机器一台生效一台不生效的真因曾是 theme-service 重设时机（持久化 dark 时早期 NC 调用因窗口未就绪未生效，Notion 上报 dark 又被"主题未变"去重不重设，v0.2.7 修）。改 koffi 路径必须测 `tests/window-dark-mode.test.js` 的 koffi 用例（含 toPtr 转换）。
-- **不要提交**：dist/、node_modules/、.playwright-mcp/、docs/superpowers/（均已 gitignore）。
+- **不要提交**：dist/、node_modules/、.playwright-mcp/、.zcode/、docs/superpowers/（均已 gitignore）。
 
 ## GitHub 与发布
 
@@ -111,4 +116,4 @@ scripts/        CDP 调试/端到端/截图脚本 + build-preload-probes.js（�
 ## 文档
 
 - README.md 仅英文；中文说明在 docs/README.zh-CN.md。改 README 时两边同步。
-- docs/superpowers/plans/ 有设计与排障记录（仅本地，不入库），改标签/Quick Find/标题栏相关逻辑前值得一读。
+- `.zcode/plans/`（以及历史上可能存在的 `docs/superpowers/plans/`）有设计与排障记录（仅本地，已 gitignore），改标签/Quick Find/标题栏相关逻辑前值得一读。

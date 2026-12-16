@@ -7,11 +7,23 @@
 const { WebContentsView } = require('electron');
 const { themeBackground } = require('./tab-manager');
 
-function createStandbyView({ partition, preloadPath, homeUrl, getCss, getTheme }) {
+function createStandbyView({ partition, preloadPath, homeUrl, getHomeUrl, getCss, getTheme }) {
   let view = null;       // 当前预热 WebContentsView
   let cssKey = null;     // 注入 CSS 的移除句柄
   let warming = false;   // 加温中（建视图→did-finish-load）
   let ready = false;     // did-finish-load 已触发
+
+  // 预热目标必须跟随当前工作区域：迁移后的工作区在 www.notion.so 是未登录状态，
+  // 预热到那边会停在 /login，认领后只能整页加载（用户可见"先跳登录页再转过去"）
+  function targetUrl() {
+    if (typeof getHomeUrl === 'function') {
+      try {
+        const u = getHomeUrl();
+        if (typeof u === 'string' && u) return u;
+      } catch { /* 回落固定 homeUrl */ }
+    }
+    return homeUrl;
+  }
 
   function reset() { view = null; cssKey = null; warming = false; ready = false; }
 
@@ -44,7 +56,7 @@ function createStandbyView({ partition, preloadPath, homeUrl, getCss, getTheme }
     if (view || warming) return; // 幂等：已有视图或正在加温则不重建
     warming = true; ready = false;
     view = makeView();
-    view.webContents.loadURL(homeUrl);
+    view.webContents.loadURL(targetUrl());
   }
 
   // 就绪时返回 { view, cssKey } 并清空内部引用（调用方须 rewarm 重建）；否则 null

@@ -5,6 +5,7 @@
 // 注意二：CDP Input.dispatchKeyEvent 触发 before-input-event 里的 preventDefault 会卡死主进程，
 //         按键必须用真实 SendKeys（与 cdp-tabs-check.js 同一套），CDP 只做只读断言
 const { execSync } = require('child_process');
+const { isNotionAppUrl } = require('./notion-target');
 const port = process.argv[2] || '9222';
 const procName = process.argv[3] || 'electron';
 const triggerSeq = process.argv[4] || '^+r';
@@ -86,7 +87,7 @@ async function main() {
   step('找 notion 页面 target');
   let page = null;
   for (let i = 0; i < 30; i++) {
-    const t = (await targets()).find((x) => x.type === 'page' && x.url.startsWith('https://www.notion.so/'));
+    const t = (await targets()).find((x) => x.type === 'page' && isNotionAppUrl(x.url));
     if (t) {
       page = await attach(t.webSocketDebuggerUrl);
       const ready = await evalOn(page, `document.readyState === 'complete' && !!document.querySelector('#notion-app')`);

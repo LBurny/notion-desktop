@@ -7,6 +7,7 @@ const { createQuickFindFlow } = require('./quick-find-flow');
 const { findSlashCommand, runSlashCommand } = require('./slash-commands');
 const { createTopbarRelay } = require('./topbar-relay');
 const { createStandbyView } = require('./standby-view');
+const { notionOriginOf } = require('./notion-hosts');
 
 function createTabs(deps) {
   const {
@@ -25,12 +26,27 @@ function createTabs(deps) {
 
   const records = new Map(); // id → { id, url, title, view: null, cssKey: null, reloaded: false }
 
+  // 新标签/预热视图的"首页"跟随当前工作区域：工作区迁到 app.notion.com 后，
+  // www.notion.so 对该账号是未登录状态——预热到那边会停在登录页，认领后只能
+  // 整页加载（表现为"先跳登录页再转过去"）。lastHomeOrigin 兜底关掉所有标签后新建。
+  let lastHomeOrigin = null;
+  function homeFor() {
+    const a = manager.active();
+    const rec = a ? records.get(a.id) : null;
+    const wc = activeNotionWc();
+    for (const u of [rec && rec.url, wc && wc.getURL()]) {
+      const origin = notionOriginOf(u);
+      if (origin) { lastHomeOrigin = origin; return origin + '/'; }
+    }
+    return lastHomeOrigin ? lastHomeOrigin + '/' : homeUrl;
+  }
+
   // 预热视图：常驻一个已加载首页的 detached 视图，newTab 认领它并经 SPA 内导航瞬时跳转，
   // 避免冷加载整个 Notion SPA。认领后立即重注最新 CSS（修"设置不生效"：预热期间注入的
   // CSS 可能落后于当前设置，watchdog 整页重载也会清空 author CSS）。认领后后台重建。
   let standbyWarmedOnce = false;
   const standby = createStandbyView({
-    partition, preloadPath, homeUrl, getCss, getTheme,
+    partition, preloadPath, homeUrl, getHomeUrl: homeFor, getCss, getTheme,
   });
   function warmStandby() { standby.warm(); }
 
@@ -41,7 +57,7 @@ function createTabs(deps) {
 
   // Quick Find 待命状态机（选中才开新标签的交互）抽至 quick-find-flow.js
   const flow = createQuickFindFlow({
-    queryWc, newTab, homeUrl,
+    queryWc, newTab, adoptView, homeUrl, getHomeUrl: homeFor,
     getActiveRec: () => {
       const a = manager.active();
       return a ? records.get(a.id) || null : null;
@@ -97,17 +113,19 @@ function createTabs(deps) {
     }
   }
 
-  function ensureView(rec) {
+  function ensureView(rec, { forceCold = false } = {}) {
     // 视图可能因崩溃/异常被销毁：若已销毁则置空重建，避免 attachActive 的 addChildView
     // 拿到已销毁视图抛 "Can't add a destroyed child view"
     if (rec.view && rec.view.webContents && !rec.view.webContents.isDestroyed()) return rec.view;
-    rec.view = null; rec.cssKey = null;
-    // 优先认领预热视图（已加载首页）：经 Notion 客户端路由瞬时跳转，避免冷加载整个 SPA。
-    // 未就绪回退下方冷加载，无回归。
-    const claimed = standby.claim();
+    rec.view = null; rec.cssKey = null; rec.claimedStandby = false;
+    // 原生接管后的原标签必须在真正激活时前台冷建，不能认领已知会
+    // 直接挂载空白的 hidden 预热视图。其它新标签仍优先认领 standby。
+    const claimed = forceCold || rec.forceCold ? null : standby.claim();
+    rec.forceCold = false;
     if (claimed) {
       rec.view = claimed.view;
       rec.cssKey = claimed.cssKey;
+      rec.claimedStandby = true; // 延迟挂载只用于预热视图（避免冷加载也被拖慢）
       wireViewEvents(rec);
       const wc = claimed.view.webContents;
       wc.setZoomFactor(getZoom());
@@ -159,7 +177,9 @@ function createTabs(deps) {
     view.setBackgroundColor(bg);
     rec.view = view;
     wireViewEvents(rec);
-    view.webContents.loadURL(rec.url);
+    // 冷视图必须先由 attachActive 挂载并 layout，再开始加载。实测在 detached 状态
+    // 先 loadURL 会被 Chromium 固定判为 hidden，之后即使挂载也只显示视图底色。
+    rec.needsColdLoad = true;
     view.webContents.on('dom-ready', () => {
       if (view.webContents.isDestroyed()) return;
       view.webContents.insertCSS(getCss(), { cssOrigin: 'author' })
@@ -202,16 +222,22 @@ function createTabs(deps) {
       // 首标签加载完成后才预热，避免与启动首加载抢带宽
       if (!standbyWarmedOnce) { standbyWarmedOnce = true; standby.warm(); }
     });
-    const onNav = (_e, isMainFrame) => {
+    const onNav = (_e, isMainFrame, navigatedUrl) => {
       if (isMainFrame === false) return;
-      // 待命期间来源页自己跳转了：flow 消费（回退 + 新标签），否则常规记账
-      if (flow.handleNav(rec, wc.getURL(), wc)) return;
-      manager.update(rec.id, { url: wc.getURL(), title: cleanTitle(wc.getTitle()) });
+      // SPA 导航的事件 URL 最可靠：Notion 客户端路由期间 webContents.getURL()
+      // 可能仍是旧页；Quick Find 原生接管时尤其不能把旧 URL 写回新标签。
+      const currentUrl = navigatedUrl || wc.getURL();
+      // 待命期间原生选中跳转了：flow 消费（当前可见视图改归新标签），否则常规记账
+      if (flow.handleNav(rec, currentUrl, wc)) return;
+      manager.update(rec.id, { url: currentUrl, title: cleanTitle(wc.getTitle()) });
+      // 记住最近一次进入的工作区域，供关掉所有标签后新建/预热兜底
+      const origin = notionOriginOf(currentUrl);
+      if (origin) lastHomeOrigin = origin;
       onChanged();
       relay.schedulePush();
     };
     wc.on('did-navigate', () => onNav());
-    wc.on('did-navigate-in-page', (_e, url, isMainFrame) => onNav(_e, isMainFrame));
+    wc.on('did-navigate-in-page', (_e, url, isMainFrame) => onNav(_e, isMainFrame, url));
     wc.on('render-process-gone', () => {
       flow.disarmIf(rec);
       if (!rec.reloaded && !wc.isDestroyed()) {
@@ -229,7 +255,7 @@ function createTabs(deps) {
           wc.session.downloadURL(url);
           return { action: 'deny' };
         case 'notion-page':
-          newTab(url);
+          newTab(url, { deferAttach: true });
           return { action: 'deny' };
         default:
           shell.openExternal(url);
@@ -272,32 +298,100 @@ function createTabs(deps) {
     for (const rec of records.values()) {
       if (rec.view && (!active || rec.id !== active.id)) {
         try { win.contentView.removeChildView(rec.view); } catch { /* 未挂载忽略 */ }
+        rec.attached = false;
       }
     }
   }
 
-  function attachActive() {
+  function attachActive(options = {}) {
     // 待命标签被切走/关掉时解除待命
     flow.onActiveChanged(manager.active() ? records.get(manager.active().id) : null);
     detachOthers();
     const active = manager.active();
     if (!active) { layout(); return; }
     const rec = records.get(active.id);
-    const view = ensureView(rec);
+    const view = ensureView(rec, options);
     win.contentView.addChildView(view);
+    rec.attached = true;
     layout();
+    if (rec.needsColdLoad) {
+      rec.needsColdLoad = false;
+      view.webContents.loadURL(rec.url);
+    }
     view.webContents.focus();
     relay.pushNow(); // 切标签即刷顶栏状态，不等导航防抖窗口
   }
 
-  function newTab(url = homeUrl, { search = false } = {}) {
+  // Quick Find 真实点击已把当前可见视图 SPA 导航到目标：不销毁、不补建，
+  // 直接把 rec 对象改归新标签，既有事件闭包也随之继续写新标签。
+  // 原标签只留 URL/标题，forceCold 保证以后激活时在 detachOthers 之后前台创建。
+  function adoptView(rec, url, wc) {
+    if (!rec || !rec.view || rec.view.webContents !== wc) return false;
+    const old = { id: rec.id, url: rec.url, title: rec.title };
+    const tab = manager.add({ url, title: cleanTitle(wc.getTitle()) });
+    if (!tab) return false;
+
+    records.delete(old.id);
+    rec.id = tab.id;
+    rec.url = url;
+    rec.title = cleanTitle(wc.getTitle());
+    rec.restoreOnClose = old.id;
+    records.set(rec.id, rec);
+    records.set(old.id, {
+      id: old.id, url: old.url, title: old.title,
+      view: null, cssKey: null, reloaded: false, attached: false,
+      claimedStandby: false, forceCold: true, restoreOnClose: null,
+    });
+    manager.update(rec.id, { url, title: rec.title });
+    attachActive(); // 同一 View 重排到最上层；不会为原标签创建视图
+    onChanged();
+    return true;
+  }
+
+  // 延迟挂载：新标签先在后台认领预热视图并跳到目标页，等页面渲染就绪才挂上窗口。
+  // 直接挂载会把预热视图的旧页面（上一个标签/最近页面）暴露约 300ms，再经历
+  // Notion 的空白过渡——用户可见「切换抖动」。延迟挂载期间旧页面保持可见，
+  // 挂载瞬间直接显示目标内容。超时兜底照常挂载（宁可慢，不卡住新标签）。
+  function attachWhenReady(rec, timeoutMs = 1500) {
+    const view = rec.view;
+    if (!view) return;
+    // 冷加载视图没有"旧页面"可露，立即挂载，保持原有即时反馈
+    if (!rec.claimedStandby) { attachActive(); return; }
+    const wc = view.webContents;
+    const target = normalizeNotionUrl(rec.url);
+    // 冷加载（getURL 已是目标）或预热视图本来就在目标页：没有旧页可露，直接挂
+    if (normalizeNotionUrl(wc.getURL()) === target) { attachActive(); return; }
+    const t0 = Date.now();
+    const tick = async () => {
+      if (wc.isDestroyed() || rec.attached || rec.view !== view) return;
+      const active = manager.active();
+      if (!active || active.id !== rec.id) return; // 用户已切走/关掉
+      const st = await queryWc(wc, 'spa-ready-query', null, 'spa-ready', 250);
+      if (wc.isDestroyed() || rec.attached || rec.view !== view) return;
+      const a2 = manager.active();
+      if (!a2 || a2.id !== rec.id) return;
+      const hrefOk = !!st && normalizeNotionUrl(st.href) === target;
+      if ((hrefOk && st.ready) || Date.now() - t0 >= timeoutMs) { attachActive(); return; }
+      setTimeout(tick, 30);
+    };
+    setTimeout(tick, 30);
+  }
+
+  function newTab(url = homeFor(), { search = false, deferAttach = false, forceCold = false } = {}) {
     const tab = manager.add({ url, title: '' });
     if (!tab) return null;
-    records.set(tab.id, { id: tab.id, url: tab.url, title: tab.title, view: null, cssKey: null, reloaded: false });
-    attachActive();
-    onChanged();
+    records.set(tab.id, { id: tab.id, url: tab.url, title: tab.title, view: null, cssKey: null, reloaded: false, attached: false, claimedStandby: false });
+    const rec = records.get(tab.id);
+    if (deferAttach) {
+      // 标签立即出现在标题栏，内容视图等就绪后再挂载
+      ensureView(rec, { forceCold });
+      onChanged();
+      attachWhenReady(rec);
+    } else {
+      attachActive({ forceCold });
+      onChanged();
+    }
     if (search) {
-      const rec = records.get(tab.id);
       const wc = rec.view.webContents;
       const fire = () => flow.trigger(rec.view, { dismissFirst: true });
       // 认领已加载完的预热视图（或极快命中缓存）不会再发 did-finish-load，等它等于永不唤起；
@@ -319,9 +413,10 @@ function createTabs(deps) {
     records.delete(rec.id);
   }
 
-  function closeTab(id) {
+  function closeTab(id, restoreId = null) {
     const rec = records.get(id);
     if (!rec) return;
+    restoreId = restoreId || rec.restoreOnClose;
     const r = manager.close(id);
     destroyRec(rec);
     if (r && r.empty) {
@@ -329,6 +424,8 @@ function createTabs(deps) {
       onEmpty();
       return;
     }
+    // 原生接管标签默认回到其来源；普通关闭没有 restoreOnClose，保持原邻居规则。
+    if (restoreId) manager.activate(restoreId);
     attachActive();
     onChanged();
   }
@@ -359,7 +456,7 @@ function createTabs(deps) {
     const data = loadTabsFile(saveFile);
     if (!data || !manager.restore(data)) return false;
     for (const t of manager.list()) {
-      records.set(t.id, { id: t.id, url: t.url, title: t.title, view: null, cssKey: null, reloaded: false });
+      records.set(t.id, { id: t.id, url: t.url, title: t.title, view: null, cssKey: null, reloaded: false, attached: false, claimedStandby: false });
     }
     attachActive(); // 懒加载：只有活动标签会真正建视图加载
     onChanged();

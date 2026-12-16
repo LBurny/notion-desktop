@@ -1,6 +1,7 @@
 // 标签页状态机（纯逻辑，不依赖 Electron，可单测）
 const fs = require('fs');
 const path = require('path');
+const { isNotionAppHost } = require('./notion-hosts');
 
 const DEFAULT_MAX_TABS = 10;
 
@@ -138,7 +139,8 @@ const NOTION_FILE_HOSTS = [
   'file.notion.so',       // 文件服务直链
   'prod-files-secure.s3.us-west-2.amazonaws.com', // 旧版 S3 直链
 ];
-const NOTION_PAGE_HOSTS = ['www.notion.so', 'notion.so'];
+// Notion 应用页主机白名单见 notion-hosts.js（含工作区迁移后的 app.notion.com）；
+// 页面链接必须按 notion-page 开应用内标签，否则会被当成 external 甩给系统浏览器
 
 function hostMatches(hostname, host) {
   return hostname === host || hostname.endsWith('.' + host);
@@ -158,9 +160,10 @@ function classifyWindowOpen(url) {
   const host = u.hostname.toLowerCase();
   if (AUTH_POPUP_HOSTS.some((h) => hostMatches(host, h))) return 'auth-popup';
   if (NOTION_FILE_HOSTS.some((h) => hostMatches(host, h))) return 'download';
-  // /signed/ 是 www.notion.so 子路径，必须先于页面规则判断
-  if (host === 'www.notion.so' && u.pathname.startsWith('/signed/')) return 'download';
-  if (NOTION_PAGE_HOSTS.includes(host)) return 'notion-page';
+  // /signed/ 是应用页主机下的子路径（www.notion.so / app.notion.com 都可能有），
+  // 必须先于页面规则判断
+  if (isNotionAppHost(host) && u.pathname.startsWith('/signed/')) return 'download';
+  if (isNotionAppHost(host)) return 'notion-page';
   return 'external';
 }
 

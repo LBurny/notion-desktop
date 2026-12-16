@@ -5,6 +5,7 @@ const { execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { isNotionAppUrl } = require('./notion-target');
 const port = process.argv[2] || '9222';
 const procName = process.argv[3] || 'electron';
 
@@ -85,7 +86,7 @@ async function main() {
 
   const initialCount = await evalOn(tb, tabCountExpr);
   console.log(`启动恢复标签数: ${initialCount}, 标题: ${await evalOn(tb, allTitlesExpr)}`);
-  const pages1 = (await targets()).filter((x) => x.type === 'page' && x.url.startsWith('https://www.notion.so'));
+  const pages1 = (await targets()).filter((x) => x.type === 'page' && isNotionAppUrl(x.url));
   check('懒加载（仅活动标签建视图）', pages1.length, 1);
   check('活动标签标题已同步（非占位符）', (await evalOn(tb, activeTitleExpr)) !== '加载中…', true);
 

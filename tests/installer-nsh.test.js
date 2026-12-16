@@ -30,6 +30,18 @@ test('完成页勾选时不建快捷方式仍由 FinishPageLeave 负责（与 cr
   assert.ok(/WinShell::SetLnkAUMI\s+"\$newDesktopLink"/.test(NSH), '快捷方式应带上 AppUserModelID');
 });
 
+test('静默升级也会刷新已存在的桌面快捷方式（防 exe 换版后图标空白）', () => {
+  const macro = NSH.match(/!macro customInstall([\s\S]*?)!macroend/);
+  assert.ok(macro, '缺少 customInstall：静默安装不走完成页，旧快捷方式不会被重建');
+  const body = macro[1];
+  assert.match(body, /\$\{If\}\s+\$\{FileExists\}\s+"\$newDesktopLink"/,
+    '只在快捷方式已存在时重建，不能擅自给全新安装/明确不要图标的用户创建');
+  assert.match(body, /CreateShortCut\s+"\$newDesktopLink"\s+"\$appExe"\s+""\s+"\$appExe"\s+0/,
+    '重建时图标取 exe 的 0 号图标');
+  assert.match(body, /WinShell::SetLnkAUMI\s+"\$newDesktopLink"/, '重建后要补 AppUserModelID');
+  assert.match(body, /SHChangeNotify/, '重建后要通知 shell 刷新图标');
+});
+
 test('卸载时删除桌面快捷方式，升级（isUpdated）时保留', () => {
   const macro = NSH.match(/!macro customUnInstall([\s\S]*?)!macroend/);
   assert.ok(macro, '缺少 customUnInstall：createDesktopShortcut=false 会把 electron-builder 自带的删除逻辑编译掉');

@@ -1,17 +1,15 @@
-// “新建标签”待命状态机（对齐官方客户端交互）：点 +/Ctrl+T 先在当前页唤起 Quick Find，
-// 选中结果的瞬间才以目标页开新标签，来源页保持不动。
-// Escape 后不等固定 150ms：探针轮询浮层关闭即走（往返约 1ms，典型 30~60ms）；
-// 探针不通（页面未就绪）退回 fallbackWaitMs 固定节奏，与旧行为一致。
-// 不变量（均实测）：摘除来源视图前必须让 Escape 处理完；待命解除后重试阶梯停轮。
+// “新建标签”原生接管：点 +/Ctrl+T 先在当前可见页唤起 Quick Find。
+// 真实结果点击/Enter 由 Notion 原生 SPA 路由；导航到达后把该可见视图改归新标签。
+// 原标签只保留 URL/标题，不在后台补视图，等实际激活时由 tabs 层前台懒恢复。
 const { normalizePickedUrl, QUICK_FIND_RETRY_DELAYS, needsEscape } = require('./quick-find');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function createQuickFindFlow({
-  queryWc, newTab, homeUrl, getActiveRec, findByWebContents,
+  queryWc, newTab, adoptView, homeUrl, getHomeUrl, getActiveRec, findByWebContents,
   retryDelays = QUICK_FIND_RETRY_DELAYS,
   pollMs = 30, escapeMaxWaitMs = 400, fallbackWaitMs = 150,
-  armTimeoutMs = 30000, dismissGraceMs = 800,
+  armTimeoutMs = 30000,
 }) {
   let pendingSearch = null; // { rec, armedAt, timer }
 
@@ -65,7 +63,10 @@ function createQuickFindFlow({
         wc.focus();
         const st = await queryWc(wc, 'quick-find-state-query', null, 'quick-find-state');
         if (armedRec && !stillArmed(armedRec)) return;
-        if (st && st.open) return;
+        if (st && st.open) {
+          if (armedRec && pendingSearch) pendingSearch.overlaySeen = true; // 浮层确实开过，导航才算选中
+          return;
+        }
         if (needsEscape(st, dismissFirst)) {
           sendEscape(wc);
           await waitOverlay(wc, (s) => !s.anyDialog);
@@ -79,16 +80,22 @@ function createQuickFindFlow({
 
   function armSearch(rec) {
     disarm();
-    pendingSearch = { rec, armedAt: Date.now(), timer: setTimeout(disarm, armTimeoutMs) };
-    rec.view.webContents.send('quick-find-arm', true);
+    // overlaySeen：浮层真的打开过才把后续导航当作用户选中。加载期重定向只记账，不接管。
+    const timer = setTimeout(disarm, armTimeoutMs);
+    // 纯守卫定时器不应阻止 Node 测试进程退出；Electron 主进程照常运行。
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    pendingSearch = { rec, armedAt: Date.now(), overlaySeen: false, timer };
+    rec.view.webContents.send('quick-find-arm', { native: true });
   }
 
   function newTabInteractive() {
     const rec = getActiveRec();
     const wc = rec && rec.view && rec.view.webContents;
-    // 当前页不可搜索（未建视图/停在错误页）时退回旧逻辑：先开首页标签再唤起搜索
+    // 错误页没有 Notion 路由可接管：退回冷加载搜索标签，且不得认领已知会
+    // 直接挂载空白的 hidden 预热视图。结果在该新标签内原生导航即可。
     if (!wc || wc.isDestroyed() || wc.getURL().startsWith('file://')) {
-      return newTab(homeUrl, { search: true });
+      const target = typeof getHomeUrl === 'function' ? getHomeUrl() : homeUrl;
+      return newTab(target || homeUrl, { search: true, forceCold: true });
     }
     armSearch(rec);
     trigger(rec.view, { dismissFirst: true, armedRec: rec });
@@ -98,32 +105,28 @@ function createQuickFindFlow({
   async function picked(senderWc, href) {
     const rec = findByWebContents(senderWc);
     if (!pendingSearch || !rec || rec !== pendingSearch.rec) return;
-    const url = normalizePickedUrl(href);
+    // 相对地址按来源页域名解析；非法 URL 仍由白名单丢弃，不解除待命。
+    const url = normalizePickedUrl(href, senderWc.isDestroyed() ? undefined : senderWc.getURL());
     if (!url) return;
-    disarm();
-    // 先关来源页上的搜索浮层，再开新标签：newTab→attachActive 会把来源视图摘除，
-    // 那之后注入的按键会被丢弃——必须等 Escape 真正处理完（浮层关闭探针命中）
-    if (!senderWc.isDestroyed()) {
-      sendEscape(senderWc);
-      await waitOverlay(senderWc, (s) => !s.open);
-    }
-    newTab(url);
+    pendingSearch.overlaySeen = true;
+    // preload 已放行真实结果点击；保持待命到 did-navigate-in-page，再由 handleNav
+    // 接管当前可见视图。提前 disarm 会把这次导航误记回来源标签。
   }
 
   function dismissed(senderWc) {
     if (!pendingSearch || findByWebContents(senderWc) !== pendingSearch.rec) return;
-    // 预热 Escape（关推广浮层用）也会触发 dismissed，宽限期内忽略
-    if (Date.now() - pendingSearch.armedAt < dismissGraceMs) return;
-    disarm();
+    disarm(); // 尚未创建新标签，取消只需解除待命
   }
 
-  // 待命期间来源页自己跳转了（如回车选中了非链接形态的结果）：
-  // 把这次跳转变成新标签，来源页退回原处。消费返回 true
+  // 待命页完成原生 SPA 导航：把这个仍在可见状态、已有完整路由状态的视图
+  // 直接改归新标签。接管失败（如达到标签上限）则回退到原页面。
   function handleNav(rec, url, wc) {
     if (!pendingSearch || pendingSearch.rec !== rec) return false;
+    if (!pendingSearch.overlaySeen) return false;
     disarm();
-    if (wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack();
-    newTab(url);
+    if (!adoptView(rec, url, wc) && wc.navigationHistory.canGoBack()) {
+      wc.navigationHistory.goBack();
+    }
     return true;
   }
 

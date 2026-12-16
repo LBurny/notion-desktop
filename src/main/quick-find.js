@@ -1,16 +1,24 @@
-// Quick Find 选中结果的 URL 归一化：只放行 notion.so 站内 https 地址
+// Quick Find 选中结果的 URL 归一化：只放行 Notion 应用页 https 地址
+// app.notion.com 必收：2026 起工作区逐步迁到新域，Quick Find 结果直接产出
+// https://app.notion.com/p/... 绝对地址；只放行 notion.so 时 preload 已
+// preventDefault、主进程却按非法 URL 丢弃 → 点击被静默吞掉、浮层残留。
+const { isNotionAppHost, notionOriginOf } = require('./notion-hosts');
+
 const BASE = 'https://www.notion.so';
 
-function normalizePickedUrl(href) {
+// base 用于解析相对地址：调用方传来源页 URL，避免 app.notion.com 页面上的
+// 相对链接被错误解析到 www.notion.so（那边可能落到登录页）
+function normalizePickedUrl(href, base = BASE) {
   if (typeof href !== 'string' || href.length === 0) return null;
+  const origin = notionOriginOf(base) || BASE;
   let url;
   try {
-    url = new URL(href, BASE);
+    url = new URL(href, origin);
   } catch {
     return null;
   }
   if (url.protocol !== 'https:') return null;
-  if (url.hostname !== 'www.notion.so' && url.hostname !== 'notion.so') return null;
+  if (!isNotionAppHost(url.hostname)) return null;
   return url.toString();
 }
 

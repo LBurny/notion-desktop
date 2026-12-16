@@ -11,6 +11,7 @@
 const { execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const { isNotionAppUrl } = require('./notion-target');
 
 const port = process.argv[2] || '9222';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -171,7 +172,7 @@ async function main() {
   let pg = null;
   const t0 = Date.now();
   while (Date.now() - t0 < 90000) {
-    const page = targets().find((t) => t.type === 'page' && t.url.startsWith('https://www.notion.so') && !t.url.includes('sw.js'));
+    const page = targets().find((t) => t.type === 'page' && isNotionAppUrl(t.url) && !t.url.includes('sw.js'));
     if (page) {
       pg = await attach(page.webSocketDebuggerUrl);
       const ready = await evalOn(pg, `!!document.querySelector('.notion-page-content') && !!document.querySelector('.notion-sidebar')`);

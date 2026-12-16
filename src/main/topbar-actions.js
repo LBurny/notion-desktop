@@ -111,11 +111,11 @@ function uiFontOf(root, getComputedStyle) {
   return null;
 }
 
-// SPA 内导航：注入隐藏 <a href> 并 .click()，触发 Notion 自身客户端路由（瞬时，
-// did-navigate-in-page / location.href 改变但 webContents.getURL() 不变）。
-// 仅 notion.so URL；调用方用 location.href 探针判定是否生效，未生效则整页加载兜底。
+// 尝试通过隐藏 <a href> 触发 Notion 客户端路由。当前 Notion 对裸锚点的合成
+// 点击可能直接做 differentDocument 整页导航（v0.2.19 实测），所以 Quick Find
+// 普通选中不得走这里；调用方必须用 location.href 探针判定，未生效再整页加载兜底。
 function spaNavigate(doc, url) {
-  if (!url || !/^https:\/\/(www\.)?notion\.so\//.test(url)) return false;
+  if (!url || !/^https:\/\/((www\.)?notion\.so|app\.notion\.com)\//.test(url)) return false;
   if (!doc || !doc.createElement || !doc.body) return false;
   const a = doc.createElement('a');
   a.href = url;

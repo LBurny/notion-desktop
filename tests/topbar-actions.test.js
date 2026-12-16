@@ -3,7 +3,7 @@ const assert = require('node:assert');
 const {
   TOPBAR_ACTIONS, pickTopbarButton, sidebarStateOf, createSidebarToggleRunner,
   createTopbarClickRunner,
-  favoriteStateOf, quickFindStateOf, uiFontOf, UI_FONT_SELECTORS,
+  favoriteStateOf, quickFindStateOf, uiFontOf, UI_FONT_SELECTORS, spaNavigate,
 } = require('../src/main/topbar-actions');
 
 // 极简 DOM stub：按选择器表命中预设元素
@@ -258,4 +258,43 @@ test('uiFontOf 页面未就绪或字体为空时返回 null', () => {
   const el = {};
   assert.strictEqual(uiFontOf(stubDoc({ [UI_FONT_SELECTORS[0]]: el }), () => ({ fontFamily: '' })), null);
   assert.strictEqual(uiFontOf(stubDoc({ [UI_FONT_SELECTORS[0]]: el }), () => ({ fontFamily: '   ' })), null);
+});
+
+// ── SPA 内导航（新标签认领预热视图）──
+// 工作区迁移到 app.notion.com 后，目标 URL 属于新域；探针必须放行，
+// 否则认领预热视图只能退回 1.5s 后的整页加载（新标签明显变慢）
+test('spaNavigate：放行 notion.so 与 app.notion.com', () => {
+  function stubPage() {
+    const clicks = [];
+    const el = { style: {}, click() { clicks.push(this.href); } };
+    return {
+      clicks,
+      doc: {
+        createElement: () => el,
+        body: { appendChild() {}, removeChild() {} },
+      },
+    };
+  }
+  const a = stubPage();
+  assert.strictEqual(spaNavigate(a.doc, 'https://app.notion.com/p/Note-abc'), true);
+  assert.strictEqual(spaNavigate(a.doc, 'https://www.notion.so/Page-x'), true);
+  assert.strictEqual(spaNavigate(a.doc, 'https://notion.so/Page-x'), true);
+  assert.deepStrictEqual(a.clicks, [
+    'https://app.notion.com/p/Note-abc',
+    'https://www.notion.so/Page-x',
+    'https://notion.so/Page-x',
+  ]);
+});
+
+test('spaNavigate：站外/仿冒域/非 https 拒绝，不注入锚点', () => {
+  let created = 0;
+  const doc = {
+    createElement: () => { created++; return { style: {}, click() {} }; },
+    body: { appendChild() {}, removeChild() {} },
+  };
+  assert.strictEqual(spaNavigate(doc, 'https://app.notion.com.evil.com/p/x'), false);
+  assert.strictEqual(spaNavigate(doc, 'https://evil.com/p/x'), false);
+  assert.strictEqual(spaNavigate(doc, 'http://app.notion.com/p/x'), false);
+  assert.strictEqual(spaNavigate(doc, ''), false);
+  assert.strictEqual(created, 0);
 });

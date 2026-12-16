@@ -3,6 +3,7 @@
 // 前置：应用以 --remote-debugging-port=9222 启动
 // 用法：node scripts/cdp-topbar-check.js [port]
 const port = process.argv[2] || '9222';
+const { isNotionAppUrl } = require('./notion-target');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -67,7 +68,7 @@ async function main() {
       if (t) tb = await attach(t.webSocketDebuggerUrl);
     }
     if (!op) {
-      const pages = ts.filter((x) => x.type === 'page' && x.url.startsWith('https://www.notion.so'));
+      const pages = ts.filter((x) => x.type === 'page' && isNotionAppUrl(x.url));
       for (const p of pages) {
         const c = await attach(p.webSocketDebuggerUrl);
         if (await isActiveView(c)) { op = c; break; }

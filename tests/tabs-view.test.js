@@ -8,6 +8,7 @@ const Module = require('module');
 function setup({ theme = 'dark' } = {}) {
   const created = [];
   const opened = []; // shell.openExternal 录制
+  const ops = [];
   // ipcMain 桩：支持 queryWc 的 send→reply 往返（location-href-query → location-href）
   const ipcListeners = {};
   const emitReply = (channel, sender, data) => {
@@ -21,21 +22,25 @@ function setup({ theme = 'dark' } = {}) {
     constructor() {
       this._url = 'https://www.notion.so/';
       this._href = 'https://www.notion.so/'; // location.href（SPA 跳转改这里，不改 getURL）
+      this._ready = true;     // spa-ready 探针：标题是否已渲染目标页
       this.cssKeys = 0;
       this._loads = 0;
       this._spaNavUrl = null;
       this._finished = false;  // did-finish-load 已触发（isLoading 用）
       this._inputs = [];       // 注入按键的 keyCode
       this._files = [];        // loadFile 记录（错误页）
+      this._title = '';
       this.session = { _downloads: [], downloadURL(u) { this._downloads.push(u); } };
     }
-    loadURL(u) { this._url = u; this._loads++; this._finished = false; }
+    loadURL(u) { this._url = u; this._loads++; this._finished = false; ops.push('loadURL'); }
     loadFile(p) { this._files.push(p); }
     on(ev, fn) {
       if (ev === 'dom-ready') this._dom = fn;
       if (ev === 'did-finish-load') { this._finish = () => { this._finished = true; fn(); }; }
       if (ev === 'before-input-event') this._bie = fn;
       if (ev === 'did-fail-load') this._fail = fn;
+      if (ev === 'did-navigate-in-page') this._navInPage = fn;
+      if (ev === 'page-title-updated') this._titleUpdated = fn;
     }
     once(ev, fn) { if (ev === 'did-finish-load') { this._onceFinish = fn; } }
     send(ch, payload) {
@@ -43,6 +48,7 @@ function setup({ theme = 'dark' } = {}) {
       else if (ch === 'location-href-query') emitReply('location-href', this, this._href);
       // 浮层探针：默认「无浮层」，让 Quick Find 注入路径走捷径（无 400ms 超时等待）
       else if (ch === 'quick-find-state-query') emitReply('quick-find-state', this, { open: false, anyDialog: false });
+      else if (ch === 'spa-ready-query') emitReply('spa-ready', this, { href: this._href, ready: this._ready });
     }
     sendInputEvent(ev) { if (ev && ev.type === 'keyDown') this._inputs.push(ev.keyCode); }
     insertCSS() { return Promise.resolve('k' + ++this.cssKeys); }
@@ -53,7 +59,7 @@ function setup({ theme = 'dark' } = {}) {
     isLoading() { return !this._finished; }
     isDestroyed() { return false; }
     getURL() { return this._url; }
-    getTitle() { return ''; }
+    getTitle() { return this._title; }
     focus() {}
     reload() {}
     close() {}
@@ -66,8 +72,11 @@ function setup({ theme = 'dark' } = {}) {
       this.bgColors = [];
     }
     setBackgroundColor(c) { this.bgColors.push(c); }
-    setBounds() {}
+    setVisible(v) { this.visible = v; }
+    setBounds() { ops.push('setBounds'); }
   }
+  const attached = []; // 当前窗口实际挂载过的视图序列
+  const detached = [];
   const electronStub = {
     WebContentsView,
     shell: { openExternal(u) { opened.push(u); } },
@@ -84,7 +93,7 @@ function setup({ theme = 'dark' } = {}) {
     const { createTabs } = orig.call(module, '../src/main/tabs');
     const { createTabManager } = require('../src/main/tab-manager');
     const tabs = createTabs({
-      win: { getContentBounds: () => ({ width: 1200, height: 800 }), contentView: { addChildView() {}, removeChildView() {} } },
+      win: { getContentBounds: () => ({ width: 1200, height: 800 }), contentView: { addChildView(v) { attached.push(v); ops.push('add'); }, removeChildView(v) { detached.push(v); ops.push('remove'); } } },
       manager: createTabManager(),
       homeUrl: 'https://www.notion.so/',
       partition: 'persist:test',
@@ -98,7 +107,7 @@ function setup({ theme = 'dark' } = {}) {
       onChanged() {}, onEmpty() {}, onTopbarState() {}, onUiFont() {},
       saveFile() {},
     });
-    return { tabs, created, opened };
+    return { tabs, created, opened, attached, detached, ops };
   } finally {
     Module.prototype.require = orig;
   }
@@ -277,10 +286,8 @@ test('newTab({search})：认领已加载视图后立即唤起 Quick Find', async
   tabs.newTab('https://www.notion.so/Page1'); // 认领预热 → 后台重建（created[1]）
   created[1].webContents._dom();
   created[1].webContents._finish(); // 第二个预热也就绪
-  // 活动页停在错误页（newTabInteractive 的回退条件）
-  tabs.activeView().webContents._url = 'file:///error.html';
-
-  tabs.newTabInteractive();
+  // 直接验证 newTab({search}) 的温热路径；错误页 forceCold 回退由 quick-find-flow 单测看护。
+  tabs.newTab('https://www.notion.so/', { search: true });
   const wc = tabs.activeView().webContents;
   assert.strictEqual(wc, created[1].webContents, '新标签应认领预热视图');
   await new Promise((r) => setTimeout(r, 80));
@@ -310,4 +317,130 @@ test('did-fail-load：ERR_ABORTED(-3) 不显示错误页，真实网络错误才
   assert.deepEqual(wc._files, [], '被中止的导航不得加载 error.html');
   wc._fail({}, -106, 'ERR_INTERNET_DISCONNECTED', 'https://www.notion.so/Page3', true);
   assert.deepEqual(wc._files, ['error.html'], '真实失败才显示错误页');
+});
+// 工作区迁移后，新标签/预热视图的首页要跟随活动页域，避免预热视图落在 www 登录页
+test('newTab 默认首页跟随活动页工作区域（app.notion.com 不回 www）', () => {
+  const { tabs, created } = setup();
+  tabs.newTab('https://app.notion.com/p/Page1');
+  tabs.newTab();
+  assert.equal(created.length, 2);
+  assert.equal(created[1].webContents._url, 'https://app.notion.com/');
+});
+
+test('关掉所有标签后 newTab 仍用上次进入的工作区域', () => {
+  const { tabs, created } = setup();
+  const id1 = tabs.newTab('https://app.notion.com/p/Page1');
+  const id2 = tabs.newTab(); // 无参调用记录 lastHomeOrigin
+  tabs.closeTab(id2);
+  tabs.closeTab(id1);
+  tabs.newTab();
+  assert.equal(created[created.length - 1].webContents._url, 'https://app.notion.com/');
+});
+
+// 新标签延迟挂载：认领预热视图后先让它后台跳到目标页，渲染就绪才挂上窗口，
+// 避免先露出预热视图的旧页面（实测约 300ms 的切换抖动）
+test('newTab(deferAttach)：目标未渲染就绪前不挂载，就绪后瞬间挂载', async () => {
+  const { tabs, created, attached } = setup();
+  tabs.newTab('https://app.notion.com/p/Page1');
+  assert.equal(created.length, 1);
+  assert.deepEqual(attached, [created[0]]);
+
+  tabs.warmStandby();
+  assert.equal(created.length, 2);
+  const standby = created[1];
+  standby.webContents._finish(); // 预热完成（可被认领）
+  await new Promise((r) => setTimeout(r, 10));
+
+  tabs.newTab('https://app.notion.com/p/Page2', { deferAttach: true });
+  const claimed = created[1];
+  assert.equal(attached.length, 1, '目标未就绪前旧页面保持可见');
+
+  claimed.webContents._ready = false;
+  claimed.webContents._href = 'https://app.notion.com/p/Page2';
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(attached.length, 1, 'href 已到但标题未就绪仍不挂载');
+
+  claimed.webContents._ready = true;
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(attached.length, 2, '就绪后挂载');
+  assert.equal(attached[1], claimed);
+});
+
+test('newTab(deferAttach)：冷加载视图没有旧页可露，立即挂载', () => {
+  const { tabs, created, attached } = setup();
+  tabs.newTab('https://app.notion.com/p/Page1', { deferAttach: true });
+  assert.equal(created.length, 1);
+  assert.deepEqual(attached, [created[0]]);
+});
+
+async function nativePick(tabs, wc, path) {
+  tabs.newTabInteractive();
+  await tabs.quickFindPicked(wc, path);
+  const url = new URL(path, wc.getURL()).href;
+  wc._navInPage({}, url, true);
+  return url;
+}
+
+test('原生接管：复用可见视图；原标签激活时才前台冷建，不认领 hidden 预热页', async () => {
+  const { tabs, created } = setup();
+  const sourceId = tabs.newTab('https://app.notion.com/p/Source');
+  const sourceView = tabs.activeView();
+  const sourceWc = sourceView.webContents;
+  sourceWc._title = 'Source | Notion';
+
+  tabs.warmStandby();
+  const standby = created[1];
+  standby.webContents._finish();
+  const before = created.length;
+
+  const targetUrl = await nativePick(tabs, sourceWc, '/p/Target');
+  const state = tabs.payload().tabs;
+  assert.equal(state.length, 2);
+  const targetId = state.find((t) => t.active).id;
+  assert.notEqual(targetId, sourceId);
+  assert.equal(state.find((t) => t.id === targetId).url, targetUrl);
+  assert.strictEqual(tabs.activeView(), sourceView, '新标签直接接管已显示的视图');
+  assert.equal(created.length, before, '接管时不得创建原标签补位视图，也不重建 standby');
+
+  tabs.activateTab(sourceId);
+  assert.notStrictEqual(tabs.activeView(), standby, '原标签不得认领已知会空白的 hidden 预热页');
+  assert.notStrictEqual(tabs.activeView(), sourceView, '原标签获得自己的前台视图');
+  assert.equal(tabs.activeView().webContents._url, 'https://app.notion.com/p/Source');
+  assert.equal(created.length, before + 1, '只在原标签真正激活时创建一个视图');
+});
+
+test('原生接管：关闭新标签默认回到它的来源标签', async () => {
+  const { tabs } = setup();
+  const sourceId = tabs.newTab('https://app.notion.com/p/Source');
+  const sourceWc = tabs.activeView().webContents;
+  await nativePick(tabs, sourceWc, '/p/Target');
+  const targetId = tabs.payload().tabs.find((t) => t.active).id;
+  tabs.closeTab(targetId);
+  assert.equal(tabs.payload().tabs.find((t) => t.active).id, sourceId);
+  assert.equal(tabs.activeView().webContents._url, 'https://app.notion.com/p/Source');
+});
+
+test('closeTab(id, restoreId)：取消搜索后恢复指定来源，而非关闭后的任意邻居', () => {
+  const { tabs } = setup();
+  const a = tabs.newTab('https://app.notion.com/p/A');
+  const b = tabs.newTab('https://app.notion.com/p/B');
+  tabs.newTab('https://app.notion.com/p/C');
+  tabs.activateTab(b);
+  const pending = tabs.newTab('https://app.notion.com/');
+  tabs.closeTab(pending, b);
+  const state = tabs.payload().tabs;
+  assert.equal(state.find((t) => t.active).id, b);
+  assert.equal(state.some((t) => t.id === a), true, '其它标签不受影响');
+});
+
+test('冷视图必须在挂载并完成布局后才 loadURL，避免后台加载导致永久 hidden', () => {
+  const { tabs, ops } = setup();
+  tabs.newTab('https://app.notion.com/p/Cold', { forceCold: true });
+  const loadAt = ops.indexOf('loadURL');
+  const addAt = ops.indexOf('add');
+  const boundsAt = ops.indexOf('setBounds');
+  assert.notEqual(loadAt, -1);
+  assert.notEqual(addAt, -1);
+  assert.notEqual(boundsAt, -1);
+  assert.ok(addAt < loadAt && boundsAt < loadAt, `实际顺序: ${ops.join(' -> ')}`);
 });

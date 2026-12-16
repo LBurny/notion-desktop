@@ -16,6 +16,20 @@
 ; 快捷方式在完成页 LEAVE 创建（installSection 因 createDesktopShortcut=false 不建），
 ; 所以直接关掉向导不会建，属已知取舍。
 
+; 安装段（含静默升级）刷新已存在的桌面快捷方式：静默安装/直接关掉向导都不会走
+; FinishPageLeave，升级时 exe 被整体替换后 Explorer 可能保留旧图标缓存（v0.2.17 实测：
+; 快捷方式 target 与 exe 内嵌图标都正常，桌面仍显示空白文档图标）。重建快捷方式会更新
+; 文件时间并触发 shell 重读图标。只在快捷方式已存在时重建——不存在说明用户没要或属全新
+; 安装（由完成页决定），安装段不能擅自创建。
+!macro customInstall
+  ${If} ${FileExists} "$newDesktopLink"
+    CreateShortCut "$newDesktopLink" "$appExe" "" "$appExe" 0 "" "" "${APP_DESCRIPTION}"
+    ClearErrors
+    WinShell::SetLnkAUMI "$newDesktopLink" "${APP_ID}"
+    System::Call 'Shell32::SHChangeNotify(i 0x8000000, i 0, i 0, i 0)'
+  ${EndIf}
+!macroend
+
 !macro customFinishPage
   Var NDShortcutCheckbox
   Var NDShortcutState

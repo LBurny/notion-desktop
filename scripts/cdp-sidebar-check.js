@@ -6,6 +6,7 @@
 //   B 冷路径（原始 bug 场景）——激活一个未加载标签，页面目标一出现立即按 ☰，
 //     此时开/收按钮尚未懒挂载，旧实现静默落空（收不回去），新实现靠重试落地
 const { execFileSync } = require('child_process');
+const { isNotionAppUrl } = require('./notion-target');
 const port = process.argv[2] || '9222';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -49,7 +50,7 @@ function check(name, actual, expected) {
 }
 
 async function notionPage() {
-  return targets().find((t) => t.type === 'page' && t.url.startsWith('https://www.notion.so') && !t.url.includes('sw.js'));
+  return targets().find((t) => t.type === 'page' && isNotionAppUrl(t.url) && !t.url.includes('sw.js'));
 }
 
 // 按 ☰（真实 IPC 路径：标题栏按钮 → main → preload 执行器）
@@ -98,13 +99,13 @@ async function main() {
   if (coldIdx === -1) {
     console.log('SKIP B：只有一个标签，无法测冷路径');
   } else {
-    const before = targets().filter((t) => t.type === 'page' && t.url.startsWith('https://www.notion.so')).map((t) => t.id);
+    const before = targets().filter((t) => t.type === 'page' && isNotionAppUrl(t.url)).map((t) => t.id);
     await evalOn(tb, `document.querySelectorAll('#tabs .tab')[${coldIdx}].click()`);
     // 等该标签的页面目标出现（可能新加载）
     let cold = null;
     for (let i = 0; i < 60 && !cold; i++) {
       await sleep(500);
-      cold = (await notionPage()) && targets().find((t) => t.type === 'page' && t.url.startsWith('https://www.notion.so') && !t.url.includes('sw.js'));
+      cold = (await notionPage()) && targets().find((t) => t.type === 'page' && isNotionAppUrl(t.url) && !t.url.includes('sw.js'));
     }
     if (!cold || before.includes(cold.id)) {
       // 目标早已加载过也算冷启动等价场景跳过说明
